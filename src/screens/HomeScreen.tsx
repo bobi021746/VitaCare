@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Platform,
   SafeAreaView,
@@ -13,14 +13,27 @@ import { Ionicons } from '@expo/vector-icons';
 import { colors } from '../theme/colors';
 import {
   COMFORT_LABELS,
-  CareProfile,
-  DailyGoal,
-  MealCategory,
-  MealEntry,
-  MealSummary,
   PREPARATION_LABELS,
-  PreparationMethod,
+  type CareProfile,
+  type DailyGoal,
+  type MealCategory,
+  type MealEntry,
+  type MealSummary,
+  type PreparationMethod,
 } from '../types/nutrition';
+import {
+  getTodayKey,
+  loadMealsForDate,
+  loadWaterForDate,
+  saveMealsForDate,
+  saveWaterForDate,
+} from '../storage/vitaStorage';
+
+export interface HomeScreenProps {
+  refreshKey?: number;
+  onOpenAddMeal?: (category?: MealCategory) => void;
+  onOpenHistory?: () => void;
+}
 
 const DEMO_PROFILE: CareProfile = {
   mode: 'gastro_recovery',
@@ -38,51 +51,6 @@ const DAILY_GOAL: DailyGoal = {
   fat: 45,
   waterMl: 2000,
 };
-
-const INITIAL_MEALS: MealEntry[] = [
-  {
-    id: '1',
-    name: 'Овесена каша на вода',
-    category: 'breakfast',
-    calories: 260,
-    carbs: 42,
-    protein: 9,
-    fat: 5,
-    grams: 220,
-    date: '2026-12-29',
-    createdAt: '2026-12-29T08:30:00.000Z',
-    preparation: 'boiled',
-    comfortAfter: 'ok',
-  },
-  {
-    id: '2',
-    name: 'Пилешки бульон с морков',
-    category: 'lunch',
-    calories: 340,
-    carbs: 24,
-    protein: 32,
-    fat: 9,
-    grams: 320,
-    date: '2026-12-29',
-    createdAt: '2026-12-29T13:00:00.000Z',
-    preparation: 'liquid',
-    comfortAfter: 'ok',
-  },
-  {
-    id: '3',
-    name: 'Печена ябълка (пюре)',
-    category: 'snack',
-    calories: 130,
-    carbs: 31,
-    protein: 1,
-    fat: 1,
-    grams: 150,
-    date: '2026-12-29',
-    createdAt: '2026-12-29T16:15:00.000Z',
-    preparation: 'pureed',
-    comfortAfter: 'ok',
-  },
-];
 
 const CATEGORY_META: Record<
   MealCategory,
@@ -115,29 +83,63 @@ function getDominantPreparation(
   return best;
 }
 
-export function HomeScreen() {
-  const [meals, setMeals] = useState<MealEntry[]>(INITIAL_MEALS);
-  const [waterMl, setWaterMl] = useState<number>(750);
-  const [selectedCategory, setSelectedCategory] =
-    useState<MealCategory>('breakfast');
+export function HomeScreen({
+  refreshKey = 0,
+  onOpenAddMeal,
+  onOpenHistory,
+}: HomeScreenProps) {
+  const [meals, setMeals] = useState<MealEntry[]>([]);
+  const [waterMl, setWaterMl] = useState<number>(0);
+  const [selectedCategory, setSelectedCategory] = useState<MealCategory | null>(
+    null
+  );
+
+  const topOffset =
+    Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) + 8 : 8;
+
+  const loadTodayData = useCallback(async () => {
+    const todayKey = getTodayKey();
+    const [storedMeals, storedWater] = await Promise.all([
+      loadMealsForDate(todayKey),
+      loadWaterForDate(todayKey),
+    ]);
+    setMeals(storedMeals);
+    setWaterMl(storedWater);
+  }, []);
+
+  useEffect(() => {
+    loadTodayData();
+  }, [loadTodayData, refreshKey]);
+
+  const handleWaterChange = async (deltaMl: number) => {
+    const nextWater = Math.min(
+      Math.max(waterMl + deltaMl, 0),
+      DAILY_GOAL.waterMl * 2
+    );
+    setWaterMl(nextWater);
+    await saveWaterForDate(nextWater, getTodayKey());
+  };
+
+  const handleDeleteMeal = async (mealId: string) => {
+    const nextMeals = meals.filter((m) => m.id !== mealId);
+    setMeals(nextMeals);
+    await saveMealsForDate(nextMeals, getTodayKey());
+  };
 
   const totals = useMemo(() => {
     return meals.reduce(
       (acc, m) => {
-        acc.calories += Number(m.calories) || 0;
-        acc.carbs += Number(m.carbs) || 0;
-        acc.protein += Number(m.protein) || 0;
-        acc.fat += Number(m.fat) || 0;
+        acc.calories += m.calories;
+        acc.carbs += m.carbs;
+        acc.protein += m.protein;
+        acc.fat += m.fat;
         return acc;
       },
       { calories: 0, carbs: 0, protein: 0, fat: 0 }
     );
   }, [meals]);
 
-  const remainingCalories = Math.max(
-    Math.round(DAILY_GOAL.calories - totals.calories),
-    0
-  );
+  const remainingCalories = Math.max(DAILY_GOAL.calories - totals.calories, 0);
 
   const mealSummaries: MealSummary[] = useMemo(() => {
     const categories: MealCategory[] = ['breakfast', 'lunch', 'snack', 'dinner'];
@@ -146,9 +148,7 @@ export function HomeScreen() {
       return {
         category,
         label: CATEGORY_META[category].label,
-        calories: Math.round(
-          items.reduce((sum, i) => sum + (Number(i.calories) || 0), 0)
-        ),
+        calories: items.reduce((sum, i) => sum + i.calories, 0),
         icon: CATEGORY_META[category].icon,
         dominantPreparation: getDominantPreparation(items),
         entriesCount: items.length,
@@ -156,35 +156,42 @@ export function HomeScreen() {
     });
   }, [meals]);
 
-  const filteredMeals = useMemo(
-    () => meals.filter((m) => m.category === selectedCategory),
-    [meals, selectedCategory]
-  );
-
-  const handleDeleteMeal = (id: string) => {
-    setMeals((prev) => prev.filter((item) => item.id !== id));
-  };
+  const selectedMeals = useMemo(() => {
+    if (!selectedCategory) return [];
+    return meals.filter((m) => m.category === selectedCategory);
+  }, [meals, selectedCategory]);
 
   const waterProgress = Math.min(waterMl / DAILY_GOAL.waterMl, 1);
 
   return (
     <SafeAreaView style={styles.safeArea}>
       <ScrollView
-        contentContainerStyle={styles.content}
+        contentContainerStyle={[styles.content, { paddingTop: topOffset }]}
         showsVerticalScrollIndicator={false}
       >
         <View style={styles.header}>
-          <View style={styles.headerText}>
+          <View>
             <Text style={styles.title}>VitaCare</Text>
             <Text style={styles.subtitle}>{DEMO_PROFILE.planSource}</Text>
           </View>
-          <View style={styles.badge}>
-            <Ionicons
-              name="shield-checkmark-outline"
-              size={14}
-              color={colors.primary}
-            />
-            <Text style={styles.badgeText}>{DEMO_PROFILE.label}</Text>
+          <View style={styles.headerActions}>
+            {onOpenHistory ? (
+              <TouchableOpacity
+                style={styles.iconBtn}
+                onPress={onOpenHistory}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="time-outline" size={18} color={colors.primary} />
+              </TouchableOpacity>
+            ) : null}
+            <View style={styles.badge}>
+              <Ionicons
+                name="shield-checkmark-outline"
+                size={14}
+                color={colors.primary}
+              />
+              <Text style={styles.badgeText}>{DEMO_PROFILE.label}</Text>
+            </View>
           </View>
         </View>
 
@@ -197,21 +204,21 @@ export function HomeScreen() {
             <View style={styles.macrosCol}>
               <MacroBar
                 label="Въглехидрати"
-                current={Math.round(totals.carbs)}
+                current={totals.carbs}
                 goal={DAILY_GOAL.carbs}
                 unit="г"
                 color={colors.accent}
               />
               <MacroBar
                 label="Протеини"
-                current={Math.round(totals.protein)}
+                current={totals.protein}
                 goal={DAILY_GOAL.protein}
                 unit="г"
                 color={colors.success}
               />
               <MacroBar
                 label="Мазнини"
-                current={Math.round(totals.fat)}
+                current={totals.fat}
                 goal={DAILY_GOAL.fat}
                 unit="г"
                 color={colors.warning}
@@ -228,7 +235,11 @@ export function HomeScreen() {
               <TouchableOpacity
                 key={tile.category}
                 style={[styles.tile, active && styles.tileActive]}
-                onPress={() => setSelectedCategory(tile.category)}
+                onPress={() =>
+                  setSelectedCategory((prev) =>
+                    prev === tile.category ? null : tile.category
+                  )
+                }
                 activeOpacity={0.8}
               >
                 <View style={styles.tileTop}>
@@ -253,59 +264,85 @@ export function HomeScreen() {
           })}
         </View>
 
-        <View style={styles.card}>
-          <View style={styles.sectionHeader}>
-            <Text style={styles.cardTitle}>
-              Записи · {CATEGORY_META[selectedCategory].label}
-            </Text>
-            <Text style={styles.sectionCount}>{filteredMeals.length} бр.</Text>
-          </View>
+        {selectedCategory ? (
+          <View style={styles.card}>
+            <View style={styles.detailHeader}>
+              <Text style={styles.cardTitle}>
+                {CATEGORY_META[selectedCategory].label} — записи
+              </Text>
+              <View style={styles.detailActions}>
+                {onOpenAddMeal ? (
+                  <TouchableOpacity
+                    style={styles.smallBtn}
+                    onPress={() => onOpenAddMeal(selectedCategory)}
+                  >
+                    <Text style={styles.smallBtnText}>+ Добави</Text>
+                  </TouchableOpacity>
+                ) : null}
+                <TouchableOpacity onPress={() => setSelectedCategory(null)}>
+                  <Text style={styles.closeText}>Затвори</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
 
-          {filteredMeals.length === 0 ? (
-            <Text style={styles.emptyText}>
-              Няма записани хранения за {CATEGORY_META[selectedCategory].label.toLowerCase()}.
-            </Text>
-          ) : (
-            <View style={styles.entriesList}>
-              {filteredMeals.map((entry) => (
-                <View key={entry.id} style={styles.entryRow}>
-                  <View style={styles.entryMain}>
-                    <Text style={styles.entryName}>{entry.name}</Text>
-                    <Text style={styles.entrySub}>
-                      {entry.grams} г · {entry.calories} ккал · В {entry.carbs}г / П {entry.protein}г / М {entry.fat}г
+            {selectedMeals.length === 0 ? (
+              <Text style={styles.emptyCategoryText}>
+                Няма записани хранения за тази категория днес.
+              </Text>
+            ) : (
+              selectedMeals.map((item) => (
+                <View key={item.id} style={styles.mealRow}>
+                  <View style={styles.mealMain}>
+                    <Text style={styles.mealTitle}>{item.name}</Text>
+                    <Text style={styles.mealSub}>
+                      {item.grams} г · {item.calories} ккал · В {item.carbs}г / П{' '}
+                      {item.protein}г / М {item.fat}г
                     </Text>
-                    <View style={styles.entryTags}>
-                      {entry.preparation ? (
-                        <View style={styles.prepTag}>
-                          <Text style={styles.prepTagText}>
-                            {PREPARATION_LABELS[entry.preparation]}
-                          </Text>
-                        </View>
+                    <View style={styles.mealTags}>
+                      {item.preparation ? (
+                        <Text style={styles.mealTag}>
+                          {PREPARATION_LABELS[item.preparation]}
+                        </Text>
                       ) : null}
-                      {entry.comfortAfter ? (
-                        <View style={styles.comfortTag}>
-                          <Text style={styles.comfortTagText}>
-                            {COMFORT_LABELS[entry.comfortAfter]}
-                          </Text>
-                        </View>
+                      {item.comfortAfter ? (
+                        <Text style={styles.mealTag}>
+                          {COMFORT_LABELS[item.comfortAfter]}
+                        </Text>
                       ) : null}
                     </View>
+                    {item.symptomNote ? (
+                      <Text style={styles.mealNote}>{item.symptomNote}</Text>
+                    ) : null}
                   </View>
                   <TouchableOpacity
-                    onPress={() => handleDeleteMeal(entry.id)}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    onPress={() => handleDeleteMeal(item.id)}
+                    hitSlop={8}
                   >
-                    <Ionicons
-                      name="trash-outline"
-                      size={18}
-                      color={colors.textMuted}
-                    />
+                    <Ionicons name="trash-outline" size={18} color="#DC2626" />
                   </TouchableOpacity>
                 </View>
-              ))}
-            </View>
-          )}
-        </View>
+              ))
+            )}
+          </View>
+        ) : null}
+
+        {onOpenAddMeal ? (
+          <TouchableOpacity
+            style={styles.addMealBtn}
+            onPress={() => onOpenAddMeal(selectedCategory ?? 'lunch')}
+            activeOpacity={0.85}
+          >
+            <Ionicons
+              name="add-circle-outline"
+              size={20}
+              color={colors.surface}
+            />
+            <Text style={styles.addMealBtnText}>
+              Добави хранене
+              {selectedCategory ? ` (${CATEGORY_META[selectedCategory].label})` : ''}
+            </Text>
+          </TouchableOpacity>
+        ) : null}
 
         <View style={styles.card}>
           <View style={styles.waterHeader}>
@@ -331,15 +368,13 @@ export function HomeScreen() {
           <View style={styles.waterActions}>
             <TouchableOpacity
               style={styles.waterBtn}
-              onPress={() =>
-                setWaterMl((w) => Math.min(w + 250, DAILY_GOAL.waterMl * 2))
-              }
+              onPress={() => handleWaterChange(250)}
             >
               <Text style={styles.waterBtnText}>+ 250 мл</Text>
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.waterBtnSecondary}
-              onPress={() => setWaterMl((w) => Math.max(w - 250, 0))}
+              onPress={() => handleWaterChange(-250)}
             >
               <Text style={styles.waterBtnSecondaryText}>- 250 мл</Text>
             </TouchableOpacity>
@@ -369,10 +404,8 @@ function MacroBar({
   return (
     <View style={styles.macroRow}>
       <View style={styles.macroLabels}>
-        <Text style={styles.macroName} numberOfLines={1}>
-          {label}
-        </Text>
-        <Text style={styles.macroNums} numberOfLines={1}>
+        <Text style={styles.macroName}>{label}</Text>
+        <Text style={styles.macroNums}>
           {current}/{goal} {unit}
         </Text>
       </View>
@@ -387,21 +420,31 @@ const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
     backgroundColor: colors.background,
-    paddingTop: Platform.OS === 'android' ? StatusBar.currentHeight ?? 16 : 0,
   },
   content: {
     padding: 16,
-    paddingBottom: 28,
     gap: 14,
   },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
   },
-  headerText: {
-    flex: 1,
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  iconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
   title: {
     fontSize: 24,
@@ -437,12 +480,12 @@ const styles = StyleSheet.create({
   summaryRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 14,
+    gap: 16,
   },
   ring: {
-    width: 102,
-    height: 102,
-    borderRadius: 51,
+    width: 104,
+    height: 104,
+    borderRadius: 52,
     borderWidth: 8,
     borderColor: colors.primary,
     alignItems: 'center',
@@ -468,11 +511,8 @@ const styles = StyleSheet.create({
   macroLabels: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    alignItems: 'center',
-    gap: 6,
   },
   macroName: {
-    flexShrink: 1,
     fontSize: 12,
     color: colors.text,
     fontWeight: '500',
@@ -494,11 +534,10 @@ const styles = StyleSheet.create({
   grid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    rowGap: 12,
+    gap: 12,
   },
   tile: {
-    width: '48.5%',
+    width: '48%',
     backgroundColor: colors.surface,
     borderRadius: 16,
     padding: 14,
@@ -527,17 +566,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: colors.primary,
   },
-  comfortTag: {
-    backgroundColor: colors.successSoft,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 999,
-  },
-  comfortTagText: {
-    fontSize: 10,
-    fontWeight: '600',
-    color: colors.success,
-  },
   tileTitle: {
     fontSize: 15,
     fontWeight: '600',
@@ -552,24 +580,38 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: colors.textMuted,
   },
-  sectionHeader: {
+  detailHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
   },
-  sectionCount: {
-    fontSize: 12,
-    color: colors.textMuted,
-    fontWeight: '600',
-  },
-  emptyText: {
-    fontSize: 13,
-    color: colors.textMuted,
-  },
-  entriesList: {
+  detailActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: 10,
   },
-  entryRow: {
+  smallBtn: {
+    backgroundColor: colors.primaryLight,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  smallBtnText: {
+    color: colors.primary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  closeText: {
+    color: colors.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  emptyCategoryText: {
+    color: colors.textMuted,
+    fontSize: 13,
+  },
+  mealRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
@@ -578,24 +620,53 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: colors.border,
   },
-  entryMain: {
+  mealMain: {
     flex: 1,
     gap: 3,
   },
-  entryName: {
-    fontSize: 14,
-    fontWeight: '600',
+  mealTitle: {
     color: colors.text,
+    fontSize: 14,
+    fontWeight: '700',
   },
-  entrySub: {
-    fontSize: 12,
+  mealSub: {
     color: colors.textMuted,
+    fontSize: 12,
   },
-  entryTags: {
+  mealTags: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 6,
-    marginTop: 4,
+    marginTop: 2,
+  },
+  mealTag: {
+    backgroundColor: colors.primaryLight,
+    color: colors.primary,
+    fontSize: 11,
+    fontWeight: '600',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  mealNote: {
+    color: colors.textMuted,
+    fontSize: 12,
+    fontStyle: 'italic',
+    marginTop: 2,
+  },
+  addMealBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: colors.primary,
+    paddingVertical: 12,
+    borderRadius: 14,
+  },
+  addMealBtnText: {
+    color: colors.surface,
+    fontSize: 14,
+    fontWeight: '700',
   },
   waterHeader: {
     flexDirection: 'row',
